@@ -4582,7 +4582,7 @@ function renderEditDashboard() {
     </article>
     <article class="editor-card editor-wide database-card">
       <div class="editor-head"><div><span class="eyebrow">Přenos dat</span><h2>Databáze</h2></div><span class="count-badge">SQLite</span></div>
-      <div class="database-workflow"><div><b>Vlastní databáze</b><p>Načtěte dříve exportovaný soubor z této mapy. Před nahrazením se ověří struktura databáze.</p></div><div class="database-buttons"><button type="button" class="secondary-button" data-action="import-database">Načíst .sqlite</button><button type="button" class="secondary-button" data-action="export-database">Stáhnout zálohu</button></div></div>
+      <div class="database-workflow"><div><b>Vlastní databáze</b><p>Načtěte dříve exportovaný soubor z této mapy nebo exportujte celý obsah SQLite do jednoho Excelu. Každá databázová tabulka dostane vlastní list.</p></div><div class="database-buttons"><button type="button" class="secondary-button" data-action="import-database">Načíst .sqlite</button><button type="button" class="secondary-button" data-action="export-database">Stáhnout zálohu</button><button type="button" class="secondary-button" data-action="export-workbook">Exportovat celý XLSX</button></div></div>
     </article>`;
   applyPeopleEditorSearch(peopleEditorSearch);
 }
@@ -5596,6 +5596,7 @@ async function handleEditorClick(event) {
     if (action === "import-tag-matrix") return document.querySelector("#tag-matrix-file")?.click();
     if (action === "import-database") return document.querySelector("#import-db-file").click();
     if (action === "export-database") return exportDatabase();
+    if (action === "export-workbook") return exportCompleteDatabaseWorkbook();
     if (action === "delete-team") {
       const row = button.closest("[data-team-id]");
       const id = +row.dataset.teamId;
@@ -6116,6 +6117,179 @@ function exportDatabase() {
   a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   showToast("Databáze byla exportována.");
+}
+
+const EXCEL_NULL_MARKER = "⟦NULL⟧";
+const EXCEL_CELL_TEXT_LIMIT = 30000;
+
+function quoteSqlIdentifier(identifier) {
+  return `"${String(identifier).replaceAll('"', '""')}"`;
+}
+
+function uniqueWorkbookSheetName(name, usedNames) {
+  const cleaned = String(name || "Tabulka")
+    .replace(/[\\/\?\*\[\]:]/g, " ")
+    .replace(/^'+|'+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim() || "Tabulka";
+  let suffix = "";
+  let index = 1;
+  let candidate = cleaned.slice(0, 31);
+  while (usedNames.has(candidate.toLocaleLowerCase("cs"))) {
+    index += 1;
+    suffix = ` (${index})`;
+    candidate = `${cleaned.slice(0, Math.max(1, 31 - suffix.length))}${suffix}`;
+  }
+  usedNames.add(candidate.toLocaleLowerCase("cs"));
+  return candidate;
+}
+
+function bytesToWorkbookBase64(value) {
+  const bytes = value instanceof Uint8Array
+    ? value
+    : value instanceof ArrayBuffer
+      ? new Uint8Array(value)
+      : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  let binary = "";
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+  }
+  return btoa(binary);
+}
+
+function workbookCellValue(value, context, overflowRows) {
+  if (value == null) return EXCEL_NULL_MARKER;
+  if (typeof value === "number" || typeof value === "boolean") return value;
+  let type = "text";
+  let serialized;
+  if (value instanceof Uint8Array || value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
+    type = "BLOB / Base64";
+    serialized = `base64:${bytesToWorkbookBase64(value)}`;
+  } else if (typeof value === "object") {
+    type = "JSON";
+    serialized = JSON.stringify(value);
+  } else {
+    serialized = String(value);
+  }
+  if (serialized.length <= EXCEL_CELL_TEXT_LIMIT) return serialized;
+  const parts = [];
+  for (let offset = 0; offset < serialized.length; offset += EXCEL_CELL_TEXT_LIMIT) {
+    parts.push(serialized.slice(offset, offset + EXCEL_CELL_TEXT_LIMIT));
+  }
+  parts.forEach((part, index) => overflowRows.push([
+    context.table, context.sheet, context.row, context.column,
+    type, index + 1, parts.length, part
+  ]));
+  return `⟦${type}: ${parts.length} částí v listu Dlouhé hodnoty⟧`;
+}
+
+function formatWorkbookSheet(sheet, rows, xlsxUtils) {
+  const columnCount = rows[0]?.length || 0;
+  if (!columnCount) return;
+  const samples = rows.slice(0, 250);
+  sheet["!cols"] = Array.from({length: columnCount}, (_, columnIndex) => ({
+    wch: Math.min(46, Math.max(10, ...samples.map(row => String(row[columnIndex] ?? "").length + 2)))
+  }));
+  sheet["!autofilter"] = {ref: `A1:${xlsxUtils.encode_col(columnCount - 1)}${Math.max(1, rows.length)}`};
+}
+
+function sqlitePragmaValue(name) {
+  const row = queryObjects(`PRAGMA ${name}`)[0];
+  return row ? Object.values(row)[0] : "";
+}
+
+async function exportCompleteDatabaseWorkbook() {
+  const buttons = [...document.querySelectorAll('[data-action="export-workbook"]')];
+  buttons.forEach(button => {
+    button.dataset.originalLabel = button.textContent;
+    button.textContent = "Připravuji XLSX…";
+    button.disabled = true;
+  });
+  showToast("Připravuji kompletní Excel databáze…");
+  try {
+    const {utils: xlsxUtils, writeFileXLSX} = await import("xlsx");
+    const workbook = xlsxUtils.book_new();
+    const supportingNames = ["Přehled", "Metadata", "Schéma", "Dlouhé hodnoty"];
+    const usedNames = new Set(supportingNames.map(name => name.toLocaleLowerCase("cs")));
+    const tables = queryObjects("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name COLLATE NOCASE");
+    const overviewRows = [["Databázová tabulka", "List v Excelu", "Počet řádků", "Počet sloupců", "Interní SQLite tabulka"]];
+    const overflowRows = [["Tabulka", "List", "Řádek dat", "Sloupec", "Typ", "Část", "Částí celkem", "Hodnota"]];
+    const tableSheetNames = [];
+
+    tables.forEach(table => {
+      const sheetName = uniqueWorkbookSheetName(table.name, usedNames);
+      const statement = db.prepare(`SELECT * FROM ${quoteSqlIdentifier(table.name)}`);
+      const columns = statement.getColumnNames();
+      const rows = [columns];
+      let rowNumber = 0;
+      while (statement.step()) {
+        rowNumber += 1;
+        rows.push(statement.get().map((value, columnIndex) => workbookCellValue(value, {
+          table: table.name,
+          sheet: sheetName,
+          row: rowNumber,
+          column: columns[columnIndex]
+        }, overflowRows)));
+      }
+      statement.free();
+      const sheet = xlsxUtils.aoa_to_sheet(rows);
+      formatWorkbookSheet(sheet, rows, xlsxUtils);
+      xlsxUtils.book_append_sheet(workbook, sheet, sheetName);
+      tableSheetNames.push(sheetName);
+      overviewRows.push([table.name, sheetName, rowNumber, columns.length, table.name.startsWith("sqlite_") ? "ano" : "ne"]);
+    });
+
+    const metadataRows = [
+      ["Vlastnost", "Hodnota"],
+      ["Exportováno", new Date().toISOString()],
+      ["Formát", "Kompletní reprezentace SQLite databáze po tabulkách"],
+      ["Počet tabulek", tables.length],
+      ["SQLite user_version", sqlitePragmaValue("user_version")],
+      ["SQLite application_id", sqlitePragmaValue("application_id")],
+      ["SQLite schema_version", sqlitePragmaValue("schema_version")],
+      ["Kódování", sqlitePragmaValue("encoding")],
+      ["Velikost stránky", sqlitePragmaValue("page_size")],
+      ["Značka NULL", EXCEL_NULL_MARKER],
+      ["Binární data", "Hodnoty BLOB jsou uloženy jako text base64:…"],
+      ["Dlouhé hodnoty", "Hodnoty nad 30 000 znaků jsou bezezbytku rozděleny do listu Dlouhé hodnoty."]
+    ];
+    const schemaObjects = queryObjects("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name COLLATE NOCASE");
+    const schemaRows = [["Typ objektu", "Název", "Tabulka", "SQL definice"], ...schemaObjects.map((item, index) => [
+      item.type,
+      item.name,
+      item.tbl_name,
+      workbookCellValue(item.sql, {
+        table: "sqlite_master",
+        sheet: "Schéma",
+        row: index + 1,
+        column: "SQL definice"
+      }, overflowRows)
+    ])];
+
+    const supportSheets = [
+      ["Přehled", overviewRows],
+      ["Metadata", metadataRows],
+      ["Schéma", schemaRows]
+    ];
+    if (overflowRows.length > 1) supportSheets.push(["Dlouhé hodnoty", overflowRows]);
+    supportSheets.forEach(([name, rows]) => {
+      const sheet = xlsxUtils.aoa_to_sheet(rows);
+      formatWorkbookSheet(sheet, rows, xlsxUtils);
+      xlsxUtils.book_append_sheet(workbook, sheet, name);
+    });
+    workbook.SheetNames = [...supportSheets.map(([name]) => name), ...tableSheetNames];
+    writeFileXLSX(workbook, `skup-tag-komplet-${new Date().toISOString().slice(0, 10)}.xlsx`, {compression: true});
+    showToast(`Kompletní XLSX obsahuje ${tables.length} databázových tabulek.`);
+  } catch (error) {
+    console.error(error);
+    showToast(`Kompletní XLSX se nepodařilo vytvořit: ${error.message}`);
+  } finally {
+    buttons.forEach(button => {
+      button.textContent = button.dataset.originalLabel || "Exportovat celý XLSX";
+      delete button.dataset.originalLabel;
+      button.disabled = false;
+    });
+  }
 }
 
 const FIELD_EXPORT_LABELS = {
